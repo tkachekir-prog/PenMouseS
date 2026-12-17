@@ -92,11 +92,11 @@ class ScrollMode(
         val (screenWidth, screenHeight) = getDisplaySize(displayManager.getDisplay(Display.DEFAULT_DISPLAY))
         val centerX = screenWidth / 2f
 
-        val topY = screenHeight * ((VERTICAL_SCROLL_SCREEN_FRACTION - 1f) / VERTICAL_SCROLL_SCREEN_FRACTION)
-        val bottomY = screenHeight * (1f / VERTICAL_SCROLL_SCREEN_FRACTION)
+        val upperY = screenHeight * SCROLL_UPPER_Y_FRACTION
+        val lowerY = screenHeight * SCROLL_LOWER_Y_FRACTION
 
-        val startY = if (isScrollingUp) topY else bottomY
-        val endY = if (isScrollingUp) bottomY else topY
+        val startY = if (isScrollingUp) lowerY else upperY
+        val endY = if (isScrollingUp) upperY else lowerY
 
         val scrollPath = Path().apply {
             moveTo(centerX, startY)
@@ -116,7 +116,9 @@ class ScrollMode(
     }
 
     companion object {
-        private const val VERTICAL_SCROLL_SCREEN_FRACTION = 5f
-        private const val GESTURE_TIME_MS = 150L
+        // 0.0 = самый верх экрана, 1.0 = самый низ
+        private const val SCROLL_UPPER_Y_FRACTION = 0.20f
+        private const val SCROLL_LOWER_Y_FRACTION = 0.65f
+        private const val GESTURE_TIME_MS = 180L
     }
 }
