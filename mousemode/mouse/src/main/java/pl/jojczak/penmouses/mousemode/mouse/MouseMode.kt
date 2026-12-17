@@ -8,6 +8,7 @@ import android.graphics.Point
 import android.os.Handler
 import android.os.SystemClock
 import android.util.Log
+import android.view.Choreographer
 import com.samsung.android.sdk.penremote.ButtonEvent
 import pl.jojczak.penmouses.core.common.notifications.NotificationsManager
 import pl.jojczak.penmouses.core.common.spen.AppToServiceEvent.ModeStatus
@@ -20,7 +21,10 @@ import pl.jojczak.penmouses.core.common.utils.getDisplaySize
 import pl.jojczak.penmouses.mousemode.base.PenConst
 import pl.jojczak.penmouses.mousemode.base.PenRunnable
 import pl.jojczak.penmouses.mousemode.basecursor.CursorMode
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class MouseMode(
@@ -51,10 +55,77 @@ class MouseMode(
     private var isHidden = false
     private var isSleeping = false
 
+    // Плавное сглаживание (60/120 FPS)
+    private var isPositionInitialized = false
+    private var targetX = 0f
+    private var targetY = 0f
+    private var currentX = 0f
+    private var currentY = 0f
+    private var isSmoothingRunning = false
+    private var lastFrameTimeNanos = 0L
+
+    private val choreographer: Choreographer by lazy { Choreographer.getInstance() }
+
+    private val smoothFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!isSmoothingRunning) return
+
+            val dt = if (lastFrameTimeNanos == 0L) {
+                DEFAULT_FRAME_DT_SEC
+            } else {
+                ((frameTimeNanos - lastFrameTimeNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+            }
+            lastFrameTimeNanos = frameTimeNanos
+
+            val alpha = 1f - exp(-SMOOTHING_SPEED * dt)
+            currentX += (targetX - currentX) * alpha
+            currentY += (targetY - currentY) * alpha
+
+            val dx = abs(targetX - currentX)
+            val dy = abs(targetY - currentY)
+
+            val finished = dx < SNAP_THRESHOLD_PX && dy < SNAP_THRESHOLD_PX
+            if (finished) {
+                currentX = targetX
+                currentY = targetY
+            }
+
+            updateCursorLayoutParams {
+                x = currentX.roundToInt()
+                y = currentY.roundToInt()
+            }
+
+            if (finished) {
+                isSmoothingRunning = false
+                lastFrameTimeNanos = 0L
+            } else {
+                choreographer.postFrameCallback(this)
+            }
+        }
+    }
+
+    private fun startSmoothing() {
+        mainHandler.post {
+            if (!isSmoothingRunning) {
+                isSmoothingRunning = true
+                lastFrameTimeNanos = 0L
+                choreographer.postFrameCallback(smoothFrameCallback)
+            }
+        }
+    }
+
+    private fun stopSmoothing() {
+        mainHandler.post {
+            isSmoothingRunning = false
+            lastFrameTimeNanos = 0L
+            choreographer.removeFrameCallback(smoothFrameCallback)
+        }
+    }
 
     override fun start() {
         super.start()
 
+        isPositionInitialized = false
         cursorAnimator.targetOpacity = cursorPreferences.getOpacity(modeStatus = ModeStatus.Mouse)
 
         sPenManager.connect(object : ConnectionResultCallback() {
@@ -75,6 +146,7 @@ class MouseMode(
     }
 
     override fun stop() {
+        stopSmoothing()
         super.stop()
         sPenManager.disconnect()
     }
@@ -107,12 +179,21 @@ class MouseMode(
 
         val (screenWidth, screenHeight) = getDisplaySize(getDisplay())
 
-        // @formatter:off
-        updateCursorLayoutParams {
-            x = (x + (deltaX * prefSensitivity * S_PEN_SENSITIVITY_MULTIPLIER).toInt()).coerceIn(0, screenWidth)
-            y = (y + (-deltaY * prefSensitivity * S_PEN_SENSITIVITY_MULTIPLIER).toInt()).coerceIn(0, screenHeight)
+        if (!isPositionInitialized) {
+            val pos = getCursorPos()
+            currentX = pos.x.toFloat()
+            currentY = pos.y.toFloat()
+            targetX = currentX
+            targetY = currentY
+            isPositionInitialized = true
         }
-        // @formatter:on
+
+        targetX = (targetX + deltaX * prefSensitivity * S_PEN_SENSITIVITY_MULTIPLIER)
+            .coerceIn(0f, screenWidth.toFloat())
+        targetY = (targetY + -deltaY * prefSensitivity * S_PEN_SENSITIVITY_MULTIPLIER)
+            .coerceIn(0f, screenHeight.toFloat())
+
+        startSmoothing()
     }
 
     private val updateStrokePathJob = object : PenRunnable(canStartJobs) {
@@ -197,6 +278,7 @@ class MouseMode(
 
     private val sleepJob = PenRunnable.create(canStartJobs) {
         isSleeping = true
+        stopSmoothing()
         cursorAnimator.fadeOutCursor()
         sPenManager.unregisterAirMotionEventListener()
         notificationsManager.showMouseSleepNotification(context)
@@ -216,5 +298,10 @@ class MouseMode(
         private const val CURSOR_MOVE_THRESHOLD_PX = 50
         private const val SLEEP_DELAY_MS = 60000L // 60s
         private const val SLEEP_DELAY_MS_HIDING_DISABLED = 300000L // 5min
+
+        // Скорость догоняния цели: меньше = плавнее (мягче), больше = резче (меньше задержка)
+        private const val SMOOTHING_SPEED = 22f
+        private const val SNAP_THRESHOLD_PX = 0.5f
+        private const val DEFAULT_FRAME_DT_SEC = 1f / 120f
     }
 }
