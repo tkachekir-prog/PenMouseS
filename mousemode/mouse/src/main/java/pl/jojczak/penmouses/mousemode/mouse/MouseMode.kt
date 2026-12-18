@@ -54,6 +54,11 @@ class MouseMode(
     private var lastStrokeY = 0f
     private var gestureStartTime = 0L
 
+    // Тройное нажатие для центровки курсора
+    private var clickCount = 0
+    private var lastClickDownTime = 0L
+    private var ignoreCurrentRelease = false
+
     private var isHidden = false
     private var isSleeping = false
 
@@ -158,6 +163,9 @@ class MouseMode(
         super.start()
 
         isPositionInitialized = false
+        clickCount = 0
+        lastClickDownTime = 0L
+        ignoreCurrentRelease = false
         resetGestureState()
         cursorAnimator.targetOpacity = cursorPreferences.getOpacity(modeStatus = ModeStatus.Mouse)
 
@@ -187,20 +195,70 @@ class MouseMode(
 
     private fun onButtonEvent(@ButtonAction type: Int, timeStamp: Long) {
         if (type == ButtonEvent.ACTION_DOWN) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastClickDownTime <= TRIPLE_CLICK_WINDOW_MS) {
+                clickCount++
+            } else {
+                clickCount = 1
+            }
+            lastClickDownTime = now
+
+            if (clickCount >= 3) {
+                clickCount = 0
+                ignoreCurrentRelease = true
+                resetGestureState()
+                centerCursor()
+                return
+            }
+
+            ignoreCurrentRelease = false
             showCursor()
             cursorAnimator.clickCursor()
             startLiveGesture()
         } else if (type == ButtonEvent.ACTION_UP) {
+            if (ignoreCurrentRelease) {
+                ignoreCurrentRelease = false
+                return
+            }
             hideCursor()
             cursorAnimator.releaseCursor()
             finishLiveGesture()
         }
     }
 
+    private fun centerCursor() {
+        val (screenWidth, screenHeight) = getDisplaySize(getDisplay())
+        val centerX = screenWidth / 2f
+        val centerY = screenHeight / 2f
+
+        stopSmoothing()
+        currentX = centerX
+        currentY = centerY
+        targetX = centerX
+        targetY = centerY
+        isPositionInitialized = true
+
+        updateCursorLayoutParams {
+            x = centerX.roundToInt()
+            y = centerY.roundToInt()
+        }
+
+        pingCursor()
+    }
+
+    private fun getPreciseCursorPos(): Pair<Float, Float> {
+        return if (isPositionInitialized) {
+            currentX to currentY
+        } else {
+            val pos = getCursorPos()
+            pos.x.toFloat() to pos.y.toFloat()
+        }
+    }
+
     private fun startLiveGesture() {
-        val pos = getCursorPos()
-        lastStrokeX = pos.x.toFloat()
-        lastStrokeY = pos.y.toFloat()
+        val (startX, startY) = getPreciseCursorPos()
+        lastStrokeX = startX
+        lastStrokeY = startY
         gestureStartTime = SystemClock.elapsedRealtime()
         isGestureActive = true
         pendingRelease = false
@@ -231,9 +289,7 @@ class MouseMode(
             return
         }
 
-        val pos = getCursorPos()
-        val nextX = pos.x.toFloat()
-        val nextY = pos.y.toFloat()
+        val (nextX, nextY) = getPreciseCursorPos()
 
         val segmentPath = Path().apply {
             moveTo(lastStrokeX, lastStrokeY)
@@ -367,8 +423,11 @@ class MouseMode(
         private const val SLEEP_DELAY_MS = 60000L // 60s
         private const val SLEEP_DELAY_MS_HIDING_DISABLED = 300000L // 5min
 
-        // Длина одного сегмента живого жеста (мс): меньше = отзывчивее, но выше нагрузка
-        private const val STROKE_SEGMENT_MS = 40L
+        // Длина одного сегмента живого жеста (мс): 16 ≈ 60 Гц
+        private const val STROKE_SEGMENT_MS = 16L
+
+        // Максимальный интервал между соседними нажатиями для тройного клика (мс)
+        private const val TRIPLE_CLICK_WINDOW_MS = 450L
 
         // Скорость догоняния цели: меньше = плавнее (мягче), больше = резче (меньше задержка)
         private const val SMOOTHING_SPEED = 22f
