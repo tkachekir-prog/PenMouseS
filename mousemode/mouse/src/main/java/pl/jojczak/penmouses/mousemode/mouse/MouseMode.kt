@@ -4,7 +4,6 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
 import android.graphics.Path
-import android.graphics.Point
 import android.os.Handler
 import android.os.SystemClock
 import android.util.Log
@@ -23,9 +22,7 @@ import pl.jojczak.penmouses.mousemode.base.PenRunnable
 import pl.jojczak.penmouses.mousemode.basecursor.CursorMode
 import kotlin.math.abs
 import kotlin.math.exp
-import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 class MouseMode(
     dispatchGesture: (GestureDescription, AccessibilityService.GestureResultCallback?, Handler?) -> Unit,
@@ -48,9 +45,14 @@ class MouseMode(
     private var prefHideDelay = cursorPreferences.getHideDelay()
     private var prefIsSleepEnabled = cursorPreferences.isSleepEnabled()
 
-    private var path = Path()
-    private var pathStartTime: Long = 0
-    private var cursorStartPos = Point()
+    // Состояние живого жеста (continueStroke)
+    private var activeStroke: GestureDescription.StrokeDescription? = null
+    private var isGestureActive = false
+    private var isStrokeInFlight = false
+    private var pendingRelease = false
+    private var lastStrokeX = 0f
+    private var lastStrokeY = 0f
+    private var gestureStartTime = 0L
 
     private var isHidden = false
     private var isSleeping = false
@@ -104,6 +106,36 @@ class MouseMode(
         }
     }
 
+    private val liveGestureCallback = object : AccessibilityService.GestureResultCallback() {
+        override fun onCompleted(gestureDescription: GestureDescription?) {
+            isStrokeInFlight = false
+
+            if (!isGestureActive) {
+                resetGestureState()
+                return
+            }
+
+            val elapsed = SystemClock.elapsedRealtime() - gestureStartTime
+            val timedOut = elapsed >= PenConst.MAX_CLICK_TIME_MS
+
+            if (pendingRelease || timedOut || !sPenManager.isSPenButtonDown) {
+                if (timedOut) {
+                    sPenManager.isSPenButtonDown = false
+                    cursorAnimator.releaseCursor()
+                }
+                dispatchContinuationStroke(willContinue = false)
+                resetGestureState()
+            } else {
+                dispatchContinuationStroke(willContinue = true)
+            }
+        }
+
+        override fun onCancelled(gestureDescription: GestureDescription?) {
+            Log.d(tagName, "Live gesture cancelled")
+            resetGestureState()
+        }
+    }
+
     private fun startSmoothing() {
         mainHandler.post {
             if (!isSmoothingRunning) {
@@ -126,6 +158,7 @@ class MouseMode(
         super.start()
 
         isPositionInitialized = false
+        resetGestureState()
         cursorAnimator.targetOpacity = cursorPreferences.getOpacity(modeStatus = ModeStatus.Mouse)
 
         sPenManager.connect(object : ConnectionResultCallback() {
@@ -146,6 +179,7 @@ class MouseMode(
     }
 
     override fun stop() {
+        resetGestureState()
         stopSmoothing()
         super.stop()
         sPenManager.disconnect()
@@ -154,23 +188,95 @@ class MouseMode(
     private fun onButtonEvent(@ButtonAction type: Int, timeStamp: Long) {
         if (type == ButtonEvent.ACTION_DOWN) {
             showCursor()
-            val cursorPosition = getCursorPos()
-            pathStartTime = timeStamp
-            cursorStartPos = Point(cursorPosition)
             cursorAnimator.clickCursor()
-
-            path = Path()
-            path.moveTo(cursorPosition.x.toFloat(), cursorPosition.y.toFloat())
-
-            mainHandler.post(updateStrokePathJob)
+            startLiveGesture()
         } else if (type == ButtonEvent.ACTION_UP) {
             hideCursor()
             cursorAnimator.releaseCursor()
-
-            mainHandler.removeCallbacks(updateStrokePathJob)
-
-            performGesture(duration = timeStamp - pathStartTime)
+            finishLiveGesture()
         }
+    }
+
+    private fun startLiveGesture() {
+        val pos = getCursorPos()
+        lastStrokeX = pos.x.toFloat()
+        lastStrokeY = pos.y.toFloat()
+        gestureStartTime = SystemClock.elapsedRealtime()
+        isGestureActive = true
+        pendingRelease = false
+        isStrokeInFlight = true
+
+        val startPath = Path().apply {
+            moveTo(lastStrokeX, lastStrokeY)
+        }
+
+        val stroke = GestureDescription.StrokeDescription(
+            startPath,
+            0L,
+            STROKE_SEGMENT_MS,
+            true
+        )
+        activeStroke = stroke
+
+        val gesture = GestureDescription.Builder()
+            .addStroke(stroke)
+            .build()
+
+        dispatchGesture(gesture, liveGestureCallback, mainHandler)
+    }
+
+    private fun dispatchContinuationStroke(willContinue: Boolean) {
+        val previousStroke = activeStroke ?: run {
+            resetGestureState()
+            return
+        }
+
+        val pos = getCursorPos()
+        val nextX = pos.x.toFloat()
+        val nextY = pos.y.toFloat()
+
+        val segmentPath = Path().apply {
+            moveTo(lastStrokeX, lastStrokeY)
+            if (nextX != lastStrokeX || nextY != lastStrokeY) {
+                lineTo(nextX, nextY)
+            }
+        }
+
+        lastStrokeX = nextX
+        lastStrokeY = nextY
+
+        val nextStroke = previousStroke.continueStroke(
+            segmentPath,
+            0L,
+            STROKE_SEGMENT_MS,
+            willContinue
+        )
+        activeStroke = nextStroke
+        isStrokeInFlight = willContinue
+
+        val gesture = GestureDescription.Builder()
+            .addStroke(nextStroke)
+            .build()
+
+        dispatchGesture(gesture, if (willContinue) liveGestureCallback else null, mainHandler)
+    }
+
+    private fun finishLiveGesture() {
+        if (!isGestureActive) return
+
+        if (isStrokeInFlight) {
+            pendingRelease = true
+        } else {
+            dispatchContinuationStroke(willContinue = false)
+            resetGestureState()
+        }
+    }
+
+    private fun resetGestureState() {
+        activeStroke = null
+        isGestureActive = false
+        isStrokeInFlight = false
+        pendingRelease = false
     }
 
     private fun onAirMotionEvent(deltaX: Float, deltaY: Float, timeStamp: Long) {
@@ -194,44 +300,6 @@ class MouseMode(
             .coerceIn(0f, screenHeight.toFloat())
 
         startSmoothing()
-    }
-
-    private val updateStrokePathJob = object : PenRunnable(canStartJobs) {
-        override fun callback() {
-            if (!sPenManager.isSPenButtonDown) return
-
-            val duration = SystemClock.elapsedRealtime() - pathStartTime
-            if (duration >= PenConst.MAX_CLICK_TIME_MS) {
-                sPenManager.isSPenButtonDown = false
-                cursorAnimator.releaseCursor()
-                performGesture(PenConst.MAX_CLICK_TIME_MS)
-                return
-            }
-
-            val cursorPosition = getCursorPos()
-            path.lineTo(cursorPosition.x.toFloat(), cursorPosition.y.toFloat())
-            mainHandler.postDelayed(this, PenConst.CLICK_PEN_UPDATE_INTERVAL_MS)
-        }
-    }
-
-    private fun performGesture(duration: Long) {
-        val cursorPosition = getCursorPos()
-        val dx = (cursorPosition.x - cursorStartPos.x).toFloat()
-        val dy = (cursorPosition.y - cursorStartPos.y).toFloat()
-        val distance = sqrt(dx.pow(2) + dy.pow(2))
-
-        val (mDuration, mPath) = if (distance < CURSOR_MOVE_THRESHOLD_PX) {
-            val staticPath = Path()
-            staticPath.moveTo(cursorPosition.x.toFloat(), cursorPosition.y.toFloat())
-
-            duration to staticPath
-        } else {
-            (duration / 2) to path
-        }
-
-        val stroke = GestureDescription.StrokeDescription(mPath, 0, mDuration)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
     }
 
     private fun pingCursor() {
@@ -278,6 +346,7 @@ class MouseMode(
 
     private val sleepJob = PenRunnable.create(canStartJobs) {
         isSleeping = true
+        resetGestureState()
         stopSmoothing()
         cursorAnimator.fadeOutCursor()
         sPenManager.unregisterAirMotionEventListener()
@@ -295,9 +364,11 @@ class MouseMode(
 
     companion object {
         private const val S_PEN_SENSITIVITY_MULTIPLIER = 20
-        private const val CURSOR_MOVE_THRESHOLD_PX = 50
         private const val SLEEP_DELAY_MS = 60000L // 60s
         private const val SLEEP_DELAY_MS_HIDING_DISABLED = 300000L // 5min
+
+        // Длина одного сегмента живого жеста (мс): меньше = отзывчивее, но выше нагрузка
+        private const val STROKE_SEGMENT_MS = 40L
 
         // Скорость догоняния цели: меньше = плавнее (мягче), больше = резче (меньше задержка)
         private const val SMOOTHING_SPEED = 22f
